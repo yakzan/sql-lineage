@@ -380,7 +380,36 @@ which tables are repeatedly joined together and emits raw structural signals
 **Markdown format** renders a section per candidate (stable keys separated from
 near-stable keys with occurrence counts), plus a skipped-files section, or a
 "No strong model candidates found" message when empty. When truncated, a note
-directs the user to raise `--max-candidates`.
+directs the user to raise `--max-candidates`. A "Repeated CTE Shapes" section
+appears when structurally identical CTEs are found across files.
+
+**Repeated CTE detection (`repeated_ctes[]`):**
+CTEs are fingerprinted by their structural shape — base tables (excluding CTE
+references), normalized join keys, and column-transformation type counts
+(passthrough/renamed/aggregated/derived/window). Column names, aliases, and
+expressions are deliberately NOT part of the fingerprint. Two CTEs with the
+same fingerprint are doing the same join work and are candidates for
+consolidation into a shared dbt intermediate model.
+
+Groups spanning ≥ `--min-co-join` distinct files are emitted:
+```json
+{
+  "repeated_cte_id": "r1",
+  "count": 2,
+  "distinct_files": 2,
+  "ctes": [
+    {"file": "q3.sql", "cte_name": "recent_orders"},
+    {"file": "q8.sql", "cte_name": "shipped_order_summary"}
+  ],
+  "fingerprint": {
+    "base_tables": ["order_items", "orders", "users"],
+    "join_keys": ["order_items.order_id = orders.id", "orders.user_id = users.id"],
+    "shape": {"aggregated": 2, "renamed": 5, "window": 0}
+  },
+  "shared_base_tables": ["order_items", "orders", "users"],
+  "note": "These CTEs share the same structural fingerprint..."
+}
+```
 
 ## Advanced Patterns
 

@@ -271,6 +271,14 @@ Options:
     aggregated (filters include WHERE clauses at all scopes: root + CTEs +
     subqueries)
 - `candidate_summary` — `{total, shown, truncated, max_candidates}`
+- `repeated_ctes[]` — CTEs that share the same structural fingerprint across
+  ≥2 distinct files (same base tables, join keys, and column-transformation
+  shape). Each entry lists the matching CTEs by file+name, the shared base
+  tables, the transformation shape, and a consolidation note. These are the
+  "same join work rebuilt in multiple places" pattern — the #1 real-world dbt
+  pain. Column names and expressions are deliberately NOT part of the
+  fingerprint; two CTEs doing the same join work but selecting different
+  columns are still consolidation candidates.
 - `hot_columns` — top selected/filtered/aggregated columns per table across the
   whole corpus
 - `skipped_files[]` — files that failed to parse (run never aborts on one bad
@@ -287,7 +295,13 @@ Options:
    - Which ad-hoc files it consolidates
    - A `SELECT ... FROM {{ ref('...') }} JOIN {{ ref('...') }} ON ...` stub
    - A one-line rationale
-4. Offer to draft `schema.yml` test entries (`not_null` / `unique` on the join
+4. Review `repeated_ctes[]`. For each group, propose **in chat**:
+   - A shared intermediate model name (snake_case)
+   - The base tables and join keys it consolidates
+   - Which files/CTEs it replaces
+   - A `{{ ref() }}`-based stub using the shared join keys
+   - A note that column selection should be unioned/merged by the analyst
+5. Offer to draft `schema.yml` test entries (`not_null` / `unique` on the join
    grain) on request.
 
 ### Caveats

@@ -117,6 +117,7 @@ Options:
   # Compound join keys (AND) are split into separate normalized pairs.
   # Column hints are per-table frequency only; derived columns are NOT reconciled across files.
   # Filter hints include WHERE clauses at all scopes (root + CTEs + subqueries).
+  # Repeated CTE shapes (same base tables + join keys + transformation counts) are surfaced as repeated_ctes[].
   # Files that fail to parse are skipped (skipped_files[]); the run never aborts.
   # candidates: [] is a valid result when the corpus is sporadic.
 ```
@@ -219,9 +220,9 @@ uv run pytest tests/test_trace_column.py -v
 | `test_list_ctes.py` | CTE listing | 5 |
 | `test_new_features.py` | Expression truncation, depth limits, diagrams | 15 |
 | `test_impact_analysis.py` | Impact analysis, self-ref resolution, data types, aggregation, summary/line-numbers, alias/base matching, UNION branches, graph export, diff impact, inline subqueries | 50 |
-| `test_corpus_analysis.py` | dbt model discovery from a SQL corpus | 33 |
+| `test_corpus_analysis.py` | dbt model discovery from a SQL corpus | 41 |
 
-**Total: 130 tests**
+**Total: 138 tests**
 
 ## License
 

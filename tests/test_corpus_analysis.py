@@ -36,8 +36,8 @@ def _run(min_co_join: int = 2, max_candidates: int = 10):
 def test_files_analyzed_and_skipped():
     result = _run()
     assert result["success"]
-    # q1-q7 analyze (7), broken.sql skipped (1).
-    assert result["files_analyzed"] == 7
+    # q1-q8 analyze (8), broken.sql skipped (1).
+    assert result["files_analyzed"] == 8
     assert result["files_skipped"] == 1
     skipped = result["skipped_files"][0]
     assert "broken.sql" in skipped["file"]
@@ -50,15 +50,15 @@ def test_single_candidate_for_recurring_group():
     assert len(cands) == 1
     c = cands[0]
     assert set(c["tables"]) == {"orders", "users", "order_items"}
-    # q1, q2, q3, q6, q7 all join the recurring group.
-    assert c["co_join_count"] == 5
+    # q1, q2, q3, q6, q7, q8 all join the recurring group.
+    assert c["co_join_count"] == 6
 
 
 def test_consolidates_files_correct():
     result = _run()
     c = result["candidates"][0]
     assert sorted(c["consolidates_files"]) == [
-        "q1.sql", "q2.sql", "q3.sql", "q6.sql", "q7.sql",
+        "q1.sql", "q2.sql", "q3.sql", "q6.sql", "q7.sql", "q8.sql",
     ]
 
 
@@ -118,8 +118,8 @@ def test_hot_columns_exclude_ctes():
 
 
 def test_min_co_join_above_threshold_yields_no_candidates():
-    # 5 occurrences now; threshold 6 yields nothing.
-    result = _run(min_co_join=6)
+    # 6 occurrences now; threshold 7 yields nothing.
+    result = _run(min_co_join=7)
     assert result["candidates"] == []
 
 
@@ -145,7 +145,7 @@ def test_markdown_contains_candidate_and_skipped():
 
 
 def test_markdown_no_candidates_message():
-    result = _run(min_co_join=6)
+    result = _run(min_co_join=7)
     md = format_as_markdown(result)
     assert "No strong model candidates found" in md
 
@@ -253,7 +253,7 @@ def test_markdown_shows_stable_and_other_keys_separately():
     md = format_as_markdown(result)
     assert "Stable join keys" in md
     assert "Other join keys" in md
-    assert "x2 of 5" in md or "x1 of 5" in md
+    assert "x2 of 6" in md or "x1 of 6" in md
 
 
 # --------------------------------------------------------------------------
@@ -367,3 +367,89 @@ def test_self_join_not_surfaced_as_candidate():
         assert result["candidates"] == []
     finally:
         os.unlink(path)
+
+
+# --------------------------------------------------------------------------
+# Pass 2: P — repeated CTE shape detection
+# --------------------------------------------------------------------------
+
+
+def test_repeated_ctes_detected():
+    """q3's recent_orders and q8's shipped_order_summary share the same
+    structural fingerprint (same base tables, join keys, transformation shape)."""
+    result = _run()
+    repeated = result["repeated_ctes"]
+    assert len(repeated) >= 1
+    r = repeated[0]
+    assert r["count"] == 2
+    assert r["distinct_files"] == 2
+    cte_pairs = {(m["file"], m["cte_name"]) for m in r["ctes"]}
+    assert ("q3.sql", "recent_orders") in cte_pairs
+    assert ("q8.sql", "shipped_order_summary") in cte_pairs
+
+
+def test_repeated_ctes_fingerprint_fields():
+    result = _run()
+    r = result["repeated_ctes"][0]
+    fp = r["fingerprint"]
+    assert fp["base_tables"] == ["order_items", "orders", "users"]
+    assert "order_items.order_id = orders.id" in fp["join_keys"]
+    assert "orders.user_id = users.id" in fp["join_keys"]
+    assert fp["shape"]["renamed"] == 5
+    assert fp["shape"]["aggregated"] == 2
+    assert fp["shape"]["window"] == 0
+
+
+def test_repeated_ctes_shared_base_tables():
+    result = _run()
+    r = result["repeated_ctes"][0]
+    assert r["shared_base_tables"] == ["order_items", "orders", "users"]
+
+
+def test_repeated_ctes_require_min_co_join():
+    """With min_co_join=3, the q3/q8 pair (count=2) should NOT be flagged."""
+    result = _run(min_co_join=3)
+    # repeated_ctes uses the same threshold; 2 < 3 means no repeated CTEs.
+    assert result["repeated_ctes"] == []
+
+
+def test_repeated_ctes_same_cte_twice_in_one_file_not_flagged():
+    """Two CTEs with the same fingerprint in the SAME file still count as
+    2 members but only 1 distinct file — below the min_co_join threshold
+    of 2 distinct files."""
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".sql", delete=False) as tf:
+        tf.write(
+            "WITH cte1 AS (SELECT u.id, u.name FROM users u WHERE u.active = true), "
+            "cte2 AS (SELECT u.id, u.name FROM users u WHERE u.active = true) "
+            "SELECT * FROM cte1 UNION ALL SELECT * FROM cte2"
+        )
+        path = tf.name
+    try:
+        files = resolve_files([f"@{path}"])
+        result = analyze_corpus(files, dialect="redshift", schema=None, min_co_join=2)
+        # Both CTEs are in the same file — only 1 distinct file, so not flagged.
+        assert result["repeated_ctes"] == []
+    finally:
+        os.unlink(path)
+
+
+def test_repeated_ctes_markdown_section():
+    result = _run()
+    md = format_as_markdown(result)
+    assert "Repeated CTE Shapes" in md
+    assert "recent_orders" in md
+    assert "shipped_order_summary" in md
+    assert "consolidating into a single shared intermediate model" in md
+
+
+def test_repeated_ctes_empty_when_none():
+    """With min_co_join high enough, no repeated CTEs are returned."""
+    result = _run(min_co_join=10)
+    assert result["repeated_ctes"] == []
+
+
+def test_repeated_ctes_note_field():
+    result = _run()
+    r = result["repeated_ctes"][0]
+    assert "consolidating" in r["note"].lower()

@@ -13,7 +13,8 @@ arguments:
 # /discover-models
 
 Discover which tables are repeatedly joined together across a corpus of ad-hoc
-SQL files, and propose candidate dbt models to consolidate them.
+SQL files, and propose candidate dbt models to consolidate them. Also surfaces
+repeated CTE shapes — the same join work rebuilt across multiple files.
 
 ## Instructions
 
@@ -37,7 +38,15 @@ Then, as the dbt-model-architect agent:
    - Which ad-hoc files it consolidates
    - A `{{ ref() }}`-based SELECT stub using the stable join keys
    - A one-line rationale
-4. Offer to draft `schema.yml` test entries on request.
+4. Review `repeated_ctes[]`. For each group, propose a shared intermediate
+   model that consolidates the structurally-identical CTEs:
+   - A suggested shared model name (snake_case)
+   - The base tables and join keys
+   - Which files/CTEs it replaces
+   - A `{{ ref() }}`-based stub
+   - A note that column selection should be merged by the analyst
+5. If both lists are empty, say "no strong candidates or repeated CTEs found".
+6. Offer to draft `schema.yml` test entries on request.
 
 ## Follow-up Suggestions
 

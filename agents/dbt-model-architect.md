@@ -43,6 +43,7 @@ Options:
 - `--dialect, -d` — SQL dialect (default: redshift)
 - `--schema, -s` — JSON schema string or `@filepath` (shared across all files)
 - `--min-co-join N` — minimum co-occurrence to flag a candidate (default: 2)
+- `--max-candidates N` — maximum candidates to return (default: 10; 0 returns none)
 - `--format, -f` — `json` (default) or `markdown`
 
 ## Workflow
@@ -50,8 +51,9 @@ Options:
 1. **Run the corpus analysis** on the user's directory of `.sql` files.
 2. **Review `candidates[]`.** For each candidate:
    - Check `co_join_count` — is it high enough to be self-evident?
-   - Check `join_key_stability.stable_keys` — are there join keys present in
-     every occurrence? Unstable joins are weaker candidates.
+   - Check `join_key_stability.keys` — are there keys with `stable: true`
+     (present in every occurrence)? Near-stable keys (`stable: false` but with
+     multiple occurrences) are weaker signals — mention them but don't over-sell.
    - Review `table_column_hints` for the tables involved.
 3. **Filter ruthlessly.** Do not surface a candidate unless you would be
    comfortable defending it. When in doubt, say so.
@@ -63,7 +65,16 @@ Options:
    - A `SELECT ... FROM {{ ref('...') }} JOIN {{ ref('...') }} ON ...` stub
      using the stable join keys and the most-frequently-selected columns
    - A one-line rationale citing the structural evidence
-5. **Offer follow-ups:**
+5. **Review `repeated_ctes[]`.** For each group:
+   - These are CTEs in different files that share the same structural
+     fingerprint (same base tables, join keys, transformation shape). This is
+     the "same join work rebuilt in multiple places" pattern — the #1 dbt pain.
+   - Propose a shared intermediate model name (snake_case)
+   - List the base tables and join keys it consolidates
+   - List which files/CTEs it replaces
+   - Provide a `{{ ref() }}`-based stub using the shared join keys
+   - Note that column selection should be unioned/merged by the analyst
+6. **Offer follow-ups:**
    - Draft `schema.yml` test entries (`not_null` / `unique` on the join grain)
    - Trace a specific column's lineage deeper with `trace_column.py`
 
@@ -73,5 +84,9 @@ Options:
   found".
 - Present each candidate as a compact block: name, tables, grain, consolidates,
   rationale, stub.
+- If `repeated_ctes[]` is non-empty, present each as a separate block: shared
+  intermediate name, base tables, join keys, replaces (files/CTEs), stub, note.
+- If both lists are empty, say "no strong candidates or repeated CTEs found"
+  and explain why (e.g. corpus too sporadic, joins unstable).
 - Always end with the caveat that candidates are structural and require analyst
   confirmation of business semantics and grain.

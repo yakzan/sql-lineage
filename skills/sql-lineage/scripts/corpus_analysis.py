@@ -36,7 +36,7 @@ from sqlglot.errors import SqlglotError
 # so we resolve by absolute path rather than a package import).
 _SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.append(str(_SCRIPT_DIR))
-from analyze_query import analyze_query  # noqa: E402
+from analyze_query import analyze_query, analyze_select  # noqa: E402
 
 
 def read_input(value: str) -> str:
@@ -155,6 +155,62 @@ def extract_filter_columns(sql: str, dialect: str | None, alias_map: dict[str, s
     return out
 
 
+def cte_fingerprint(
+    cte_body: exp.Expression,
+    file_cte_names: set[str],
+    dialect: str | None,
+) -> dict | None:
+    """Compute a structural fingerprint for a CTE body.
+
+    The fingerprint captures the "shape" of the CTE — which base tables it
+    reads from, which join keys connect them, and the distribution of column
+    transformation types. Two CTEs with the same fingerprint are structurally
+    identical (same join work, same transformation pattern) and are candidates
+    for consolidation into a shared dbt intermediate model.
+
+    Column names and expressions are deliberately NOT part of the fingerprint
+    — two CTEs joining the same tables on the same keys but selecting different
+    columns are still consolidation candidates.
+
+    Returns None if the CTE body cannot be analyzed.
+    """
+    try:
+        r = analyze_select(cte_body, dialect, None)
+    except Exception:
+        return None
+
+    tables = r.get("tables", [])
+    # Exclude CTE names defined in the same file (they're not base tables).
+    base_tables = sorted({t["name"] for t in tables if t["name"] not in file_cte_names})
+    alias_map = build_alias_to_table(tables)
+
+    # Normalized join keys within the CTE body.
+    join_keys: set[str] = set()
+    for j in r.get("joins", []):
+        cond = j.get("condition")
+        if cond:
+            for k in normalize_join_key(cond, alias_map, dialect):
+                join_keys.add(k)
+
+    # Transformation shape: count of passthrough/renamed/aggregated/derived/window.
+    shape: dict[str, int] = {}
+    for c in r.get("columns", []):
+        t = c.get("transformation", "unknown")
+        shape[t] = shape.get(t, 0) + 1
+    shape["window"] = len(r.get("window_functions", []))
+
+    return {
+        "base_tables": base_tables,
+        "join_keys": sorted(join_keys),
+        "shape": shape,
+    }
+
+
+def fingerprint_hash(fp: dict) -> str:
+    """Stable hash for grouping identical fingerprints."""
+    return json.dumps(fp, sort_keys=True)
+
+
 def analyze_corpus(
     files: list[Path],
     dialect: str | None,
@@ -164,6 +220,8 @@ def analyze_corpus(
 ) -> dict:
     per_file: list[dict] = []
     skipped: list[dict] = []
+    # Collect CTE entries for repeated-CTE detection: {file, cte_name, fingerprint, fingerprint_hash}
+    all_ctes: list[dict] = []
 
     for path in files:
         try:
@@ -209,6 +267,21 @@ def analyze_corpus(
         alias_map = build_alias_to_table(tables)
         table_names = sorted(base_table_set)
         fname = entry["file"]
+
+        # Collect CTE fingerprints for repeated-CTE detection.
+        try:
+            file_ast = sqlglot.parse_one(entry["sql"], dialect=dialect)
+            for cte in file_ast.find_all(exp.CTE):
+                fp = cte_fingerprint(cte.this, cte_names, dialect)
+                if fp:
+                    all_ctes.append({
+                        "file": fname,
+                        "cte_name": cte.alias,
+                        "fingerprint": fp,
+                        "fingerprint_hash": fingerprint_hash(fp),
+                    })
+        except SqlglotError:
+            pass  # Per-CTE failures are non-fatal; the file already analyzed OK.
 
         # Per-table column hints (selected / aggregated) from column sources.
         for col in a.get("columns", []):
@@ -329,6 +402,39 @@ def analyze_corpus(
         candidates = candidates[:max_candidates]
         truncated = True
 
+    # ---- Repeated CTE detection (structural fingerprint clustering) ----
+    # Group CTEs by fingerprint hash; emit groups spanning >=2 distinct files
+    # with count >= min_co_join (reusing the same threshold, per design decision).
+    fp_groups: dict[str, list[dict]] = defaultdict(list)
+    for entry in all_ctes:
+        fp_groups[entry["fingerprint_hash"]].append(entry)
+
+    repeated_ctes: list[dict] = []
+    rid = 0
+    # Sort by group size desc, then by hash for determinism.
+    for h, members in sorted(fp_groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        distinct_files = sorted({m["file"] for m in members})
+        if len(distinct_files) < min_co_join:
+            continue
+        rid += 1
+        fp = members[0]["fingerprint"]
+        repeated_ctes.append({
+            "repeated_cte_id": f"r{rid}",
+            "count": len(members),
+            "distinct_files": len(distinct_files),
+            "ctes": [
+                {"file": m["file"], "cte_name": m["cte_name"]}
+                for m in sorted(members, key=lambda m: (m["file"], m["cte_name"]))
+            ],
+            "fingerprint": fp,
+            "shared_base_tables": fp["base_tables"],
+            "note": (
+                "These CTEs share the same structural fingerprint (same source "
+                "tables, join keys, and column-transformation shape). Consider "
+                "consolidating into a single shared intermediate model."
+            ),
+        })
+
     return {
         "success": True,
         "dialect": dialect,
@@ -342,6 +448,7 @@ def analyze_corpus(
             "truncated": truncated,
             "max_candidates": max_candidates,
         },
+        "repeated_ctes": repeated_ctes,
         "hot_columns": hot_columns,
     }
 
@@ -369,50 +476,68 @@ def format_as_markdown(result: dict) -> str:
             "repeated joins are below the configured threshold "
             "(try lowering `--min-co-join`)."
         )
-        return "\n".join(lines)
-
-    summary = result.get("candidate_summary", {})
-    if summary.get("truncated"):
-        lines.append(
-            f"> Showing top {summary['shown']} of {summary['total']} candidates. "
-            f"Raise `--max-candidates` to see more."
-        )
         lines.append("")
-
-    lines.append(f"## Candidates (showing {len(cands)} of {summary.get('total', len(cands))})")
-    lines.append("")
-    for c in cands:
-        lines.append(f"### {c['candidate_id']}: {', '.join(c['tables'])}")
-        lines.append(f"- **Co-join count**: {c['co_join_count']}")
-        lines.append(f"- **Consolidates**: {', '.join(c['consolidates_files'])}")
-
-        # Join key stability: show stable keys prominently, then near-stable.
-        stability = c["join_key_stability"]
-        stable = [e for e in stability["keys"] if e["stable"]]
-        unstable = [e for e in stability["keys"] if not e["stable"]]
-        if stable:
+    else:
+        summary = result.get("candidate_summary", {})
+        if summary.get("truncated"):
             lines.append(
-                "- **Stable join keys** (present in every occurrence): "
-                + "; ".join(f"`{e['key']}`" for e in stable)
+                f"> Showing top {summary['shown']} of {summary['total']} candidates. "
+                f"Raise `--max-candidates` to see more."
             )
-        if unstable:
-            lines.append("- **Other join keys**:")
-            for e in unstable:
-                lines.append(
-                    f"  - `{e['key']}` (x{e['occurrences']} of {c['co_join_count']})"
-                )
+            lines.append("")
 
-        lines.append("- **Join conditions** (normalized):")
-        for jc in c["join_conditions"]:
-            norm = ", ".join(jc["normalized"]) or jc["condition"]
-            lines.append(f"  - `{norm}` (x{jc['occurrences']})")
-        lines.append("- **Per-table column hints**:")
-        for tbl, hints in c["table_column_hints"].items():
-            sel = ", ".join(h["column"] for h in hints["selected"]) or "-"
-            flt = ", ".join(h["column"] for h in hints["filtered"]) or "-"
-            agg = ", ".join(h["column"] for h in hints["aggregated"]) or "-"
-            lines.append(f"  - `{tbl}`: selected=[{sel}] filtered=[{flt}] aggregated=[{agg}]")
+        lines.append(f"## Candidates (showing {len(cands)} of {summary.get('total', len(cands))})")
         lines.append("")
+        for c in cands:
+            lines.append(f"### {c['candidate_id']}: {', '.join(c['tables'])}")
+            lines.append(f"- **Co-join count**: {c['co_join_count']}")
+            lines.append(f"- **Consolidates**: {', '.join(c['consolidates_files'])}")
+
+            # Join key stability: show stable keys prominently, then near-stable.
+            stability = c["join_key_stability"]
+            stable = [e for e in stability["keys"] if e["stable"]]
+            unstable = [e for e in stability["keys"] if not e["stable"]]
+            if stable:
+                lines.append(
+                    "- **Stable join keys** (present in every occurrence): "
+                    + "; ".join(f"`{e['key']}`" for e in stable)
+                )
+            if unstable:
+                lines.append("- **Other join keys**:")
+                for e in unstable:
+                    lines.append(
+                        f"  - `{e['key']}` (x{e['occurrences']} of {c['co_join_count']})"
+                    )
+
+            lines.append("- **Join conditions** (normalized):")
+            for jc in c["join_conditions"]:
+                norm = ", ".join(jc["normalized"]) or jc["condition"]
+                lines.append(f"  - `{norm}` (x{jc['occurrences']})")
+            lines.append("- **Per-table column hints**:")
+            for tbl, hints in c["table_column_hints"].items():
+                sel = ", ".join(h["column"] for h in hints["selected"]) or "-"
+                flt = ", ".join(h["column"] for h in hints["filtered"]) or "-"
+                agg = ", ".join(h["column"] for h in hints["aggregated"]) or "-"
+                lines.append(f"  - `{tbl}`: selected=[{sel}] filtered=[{flt}] aggregated=[{agg}]")
+            lines.append("")
+
+    # ---- Repeated CTE shapes ----
+    repeated = result.get("repeated_ctes", [])
+    if repeated:
+        lines.append(f"## Repeated CTE Shapes ({len(repeated)})")
+        lines.append("")
+        for r in repeated:
+            lines.append(f"### {r['repeated_cte_id']}: {r['count']} CTE(s) across {r['distinct_files']} file(s)")
+            cte_list = ", ".join(f"`{m['file']}::{m['cte_name']}`" for m in r["ctes"])
+            lines.append(f"- **CTEs**: {cte_list}")
+            lines.append(f"- **Shared base tables**: {', '.join(r['shared_base_tables']) or '(none)'}")
+            fp = r["fingerprint"]
+            shape_str = ", ".join(f"{k}: {v}" for k, v in sorted(fp["shape"].items()))
+            lines.append(f"- **Transformation shape**: {shape_str}")
+            if fp["join_keys"]:
+                lines.append(f"- **Join keys**: {'; '.join(fp['join_keys'])}")
+            lines.append(f"- {r['note']}")
+            lines.append("")
 
     return "\n".join(lines)
 
@@ -460,6 +585,7 @@ def main():
                 "truncated": False,
                 "max_candidates": args.max_candidates,
             },
+            "repeated_ctes": [],
             "hot_columns": {},
         }
     else:
