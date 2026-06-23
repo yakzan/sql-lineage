@@ -83,7 +83,14 @@ def resolve_files(inputs: list[str]) -> list[Path]:
 
 
 def build_alias_to_table(tables: list[dict]) -> dict[str, str]:
-    """Map alias -> base table name. Also map base name -> itself."""
+    """Map alias -> base table name. Also map base name -> itself.
+
+    Known limitation: this is a flat (non-scope-aware) map. If the same alias
+    is bound to different physical tables in different scopes within one file
+    (e.g. a CTE and the outer query both alias their first table as `o`), the
+    last binding wins and filter columns may be misattributed. Scope-aware
+    resolution is deferred to v2; rare in practice for ad-hoc analytical SQL.
+    """
     m: dict[str, str] = {}
     for t in tables:
         name = t["name"]
@@ -138,6 +145,12 @@ def extract_filter_columns(sql: str, dialect: str | None, alias_map: dict[str, s
     keeping filter scope consistent with the selected/aggregated hints (which
     are derived from the full AST). Done with a separate lightweight parse so
     we don't modify analyze_query.
+
+    Caveat: alias resolution uses the flat alias_map from build_alias_to_table,
+    which is not scope-aware. If the same alias letter maps to different tables
+    across scopes in one file, filter columns may be misattributed. See that
+    function's docstring.
+
     Returns an empty list if there is no WHERE or the SQL can't be parsed.
     """
     try:
@@ -236,14 +249,13 @@ def analyze_corpus(
         per_file.append({"file": path.name, "path": str(path), "analysis": result, "sql": sql})
 
     # ---- Aggregation ----
-    # co_joins: frozenset(table_names) -> {count, files, conditions: Counter, keys: Counter, key_to_condition: dict}
+    # co_joins: frozenset(table_names) -> {count, files, conditions: Counter, keys: Counter}
     co_joins: dict[frozenset, dict] = defaultdict(
         lambda: {
             "count": 0,
             "files": [],
             "conditions": Counter(),
             "keys": Counter(),
-            "key_to_condition": {},
         }
     )
     # table_usage: table -> {files: set, selected: Counter, filtered: Counter, aggregated: Counter}
@@ -314,15 +326,9 @@ def analyze_corpus(
                 cond = j.get("condition")
                 if not cond:
                     continue
-            for j in a.get("joins", []):
-                cond = j.get("condition")
-                if not cond:
-                    continue
                 grp["conditions"][cond] += 1
                 for nkey in normalize_join_key(cond, alias_map, dialect):
                     grp["keys"][nkey] += 1
-                    # Map normalized key back to a raw condition for display.
-                    grp["key_to_condition"].setdefault(nkey, cond)
 
     # ---- Build candidates ----
     candidates = []
@@ -403,8 +409,11 @@ def analyze_corpus(
         truncated = True
 
     # ---- Repeated CTE detection (structural fingerprint clustering) ----
-    # Group CTEs by fingerprint hash; emit groups spanning >=2 distinct files
-    # with count >= min_co_join (reusing the same threshold, per design decision).
+    # Group CTEs by fingerprint hash; emit groups spanning >= `min_co_join`
+    # distinct files. NOTE: --min-co-join is intentionally reused here as the
+    # repeated-CTE threshold (a design decision, not an accident). Raising it
+    # suppresses both co-join candidates and repeated-CTE groups. If you need
+    # independent control, add a separate --min-cte-repeat flag (deferred v2).
     fp_groups: dict[str, list[dict]] = defaultdict(list)
     for entry in all_ctes:
         fp_groups[entry["fingerprint_hash"]].append(entry)
