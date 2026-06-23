@@ -256,16 +256,25 @@ Options:
 - `--dialect, -d` — SQL dialect (default: redshift)
 - `--schema, -s` — JSON schema string or `@filepath` (shared across all files)
 - `--min-co-join N` — minimum co-occurrence to flag a candidate (default: 2)
+- `--max-candidates N` — maximum candidates to return (default: 10; 0 returns none)
 - `--format, -f` — `json` (default) or `markdown`
 
 ### What you get
 - `candidates[]` — table groups joined together in multiple files, with:
   - `co_join_count` and `consolidates_files`
-  - `join_conditions` ranked by occurrence
-  - `join_key_stability.stable_keys` — join keys present in *every* occurrence
-  - `table_column_hints` — per-table columns that are selected / filtered / aggregated
-- `hot_columns` — top selected/filtered/aggregated columns per table across the whole corpus
-- `skipped_files[]` — files that failed to parse (run never aborts on one bad file)
+  - `join_conditions` ranked by occurrence, each with a normalized form
+  - `join_key_stability.keys` — per key: `{key, occurrences, stable}` where
+    `stable` means present in *every* occurrence. Near-stable keys (present in
+    some but not all files) are reported with their occurrence count so you can
+    judge how strong the signal is.
+  - `table_column_hints` — per-table columns that are selected / filtered /
+    aggregated (filters include WHERE clauses at all scopes: root + CTEs +
+    subqueries)
+- `candidate_summary` — `{total, shown, truncated, max_candidates}`
+- `hot_columns` — top selected/filtered/aggregated columns per table across the
+  whole corpus
+- `skipped_files[]` — files that failed to parse (run never aborts on one bad
+  file)
 
 ### Agent workflow
 1. Run `corpus_analysis.py` on the directory.
@@ -289,6 +298,11 @@ Options:
   in one file will not be matched against `net_revenue` in another.
 - CTEs and subquery aliases are excluded from candidates; only base source
   tables are considered for co-join grouping.
+- Self-referential joins (e.g. `users u1 JOIN users u2 ON u1.id = u2.manager_id`)
+  are **not surfaced** as candidates in v1 — they collapse to a single-table set
+  with no co-join group.
+- Compound join keys (`ON a.id = b.id AND a.tenant = b.tenant`) are split into
+  separate normalized pairs, each tracked independently for stability.
 - `candidates: []` is a valid result when the corpus is sporadic.
 
 ## For Complex Analysis

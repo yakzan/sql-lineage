@@ -93,46 +93,65 @@ def build_alias_to_table(tables: list[dict]) -> dict[str, str]:
     return m
 
 
-def normalize_join_key(condition: str, alias_map: dict[str, str], dialect: str | None) -> str | None:
-    """Normalize a join condition like 'o.user_id = u.id' to a canonical
-    'orders.user_id = users.id' form (sides sorted), so the same join
-    expressed with different aliases is recognized as identical."""
+def normalize_join_key(condition: str, alias_map: dict[str, str], dialect: str | None) -> list[str]:
+    """Normalize a join condition to canonical 'table.col = table.col' pairs
+    (sides sorted within each pair).
+
+    Handles compound conditions joined by AND, e.g.
+        'o.id = oi.order_id AND o.tenant_id = oi.tenant_id'
+    returns both pairs. Each pair's sides are sorted alphabetically so the
+    same join expressed with different aliases is recognized as identical.
+
+    Returns a list of normalized pair strings (possibly empty on failure).
+    """
     if not condition:
-        return None
+        return []
     try:
         expr = sqlglot.parse_one(condition, dialect=dialect, into=exp.Condition)
     except SqlglotError:
-        return None
-    sides = []
-    for col in expr.find_all(exp.Column):
-        tbl = col.table or "unknown"
-        base = alias_map.get(tbl, tbl)
-        sides.append(f"{base}.{col.name}")
-    if len(sides) < 2:
-        return None
-    # Use the first two column references (a join condition is typically a=b).
-    pair = sorted(sides[:2])
-    return f"{pair[0]} = {pair[1]}"
+        return []
+
+    # Split compound conditions on AND into individual equalities.
+    equalities = list(expr.find_all(exp.EQ))
+    if not equalities:
+        return []
+
+    pairs: list[str] = []
+    for eq in equalities:
+        sides = []
+        for col in eq.find_all(exp.Column):
+            tbl = col.table or "unknown"
+            base = alias_map.get(tbl, tbl)
+            sides.append(f"{base}.{col.name}")
+        if len(sides) >= 2:
+            # Use the first two column references of this equality.
+            pair = sorted(sides[:2])
+            pairs.append(f"{pair[0]} = {pair[1]}")
+    return pairs
 
 
 def extract_filter_columns(sql: str, dialect: str | None, alias_map: dict[str, str]) -> list[tuple[str, str]]:
-    """Walk the WHERE clause and return [(base_table, column), ...].
+    """Walk ALL WHERE clauses in the query (root + CTEs + subqueries) and
+    return [(base_table, column), ...].
 
-    Done with a separate lightweight parse so we don't modify analyze_query.
-    Returns an empty list if there's no WHERE or it can't be parsed.
+    Uses find_all(exp.Where) so filters nested inside CTEs are counted too,
+    keeping filter scope consistent with the selected/aggregated hints (which
+    are derived from the full AST). Done with a separate lightweight parse so
+    we don't modify analyze_query.
+    Returns an empty list if there is no WHERE or the SQL can't be parsed.
     """
     try:
         ast = sqlglot.parse_one(sql, dialect=dialect)
     except SqlglotError:
         return []
-    where = ast.find(exp.Where) if ast else None
-    if not where:
+    if not ast:
         return []
     out = []
-    for col in where.find_all(exp.Column):
-        tbl = col.table or "unknown"
-        base = alias_map.get(tbl, tbl)
-        out.append((base, col.name))
+    for where in ast.find_all(exp.Where):
+        for col in where.find_all(exp.Column):
+            tbl = col.table or "unknown"
+            base = alias_map.get(tbl, tbl)
+            out.append((base, col.name))
     return out
 
 
@@ -141,6 +160,7 @@ def analyze_corpus(
     dialect: str | None,
     schema: dict | None,
     min_co_join: int,
+    max_candidates: int = 10,
 ) -> dict:
     per_file: list[dict] = []
     skipped: list[dict] = []
@@ -158,9 +178,15 @@ def analyze_corpus(
         per_file.append({"file": path.name, "path": str(path), "analysis": result, "sql": sql})
 
     # ---- Aggregation ----
-    # co_joins: frozenset(table_names) -> {count, files, conditions: Counter, keys: Counter}
+    # co_joins: frozenset(table_names) -> {count, files, conditions: Counter, keys: Counter, key_to_condition: dict}
     co_joins: dict[frozenset, dict] = defaultdict(
-        lambda: {"count": 0, "files": [], "conditions": Counter(), "keys": Counter()}
+        lambda: {
+            "count": 0,
+            "files": [],
+            "conditions": Counter(),
+            "keys": Counter(),
+            "key_to_condition": {},
+        }
     )
     # table_usage: table -> {files: set, selected: Counter, filtered: Counter, aggregated: Counter}
     table_usage: dict[str, dict] = defaultdict(
@@ -215,10 +241,15 @@ def analyze_corpus(
                 cond = j.get("condition")
                 if not cond:
                     continue
+            for j in a.get("joins", []):
+                cond = j.get("condition")
+                if not cond:
+                    continue
                 grp["conditions"][cond] += 1
-                nkey = normalize_join_key(cond, alias_map, dialect)
-                if nkey:
+                for nkey in normalize_join_key(cond, alias_map, dialect):
                     grp["keys"][nkey] += 1
+                    # Map normalized key back to a raw condition for display.
+                    grp["key_to_condition"].setdefault(nkey, cond)
 
     # ---- Build candidates ----
     candidates = []
@@ -230,14 +261,30 @@ def analyze_corpus(
             continue
         cid += 1
         tables_sorted = sorted(table_set)
+        total = info["count"]
 
-        # Join conditions ranked by occurrence.
-        join_conditions = [
-            {"condition": c, "occurrences": n}
-            for c, n in info["conditions"].most_common()
+        # Join conditions ranked by occurrence, each annotated with its
+        # normalized form(s) so markdown can show the clean version.
+        join_conditions = []
+        for c, n in info["conditions"].most_common():
+            nkeys = normalize_join_key(c, {}, dialect) if c else []
+            join_conditions.append({
+                "condition": c,
+                "normalized": nkeys,
+                "occurrences": n,
+            })
+
+        # Rich key stability: per-key occurrences + stable flag.
+        # Sorted by occurrences desc, then key asc for determinism.
+        key_entries = [
+            {
+                "key": k,
+                "occurrences": n,
+                "stable": n >= total,
+            }
+            for k, n in sorted(info["keys"].items(), key=lambda kv: (-kv[1], kv[0]))
         ]
-        # Stable keys = keys present in every occurrence of the group.
-        stable_keys = [k for k, n in info["keys"].items() if n >= info["count"]]
+        stable_keys = [e["key"] for e in key_entries if e["stable"]]
 
         # Per-table column hints for tables in this candidate.
         hints = {}
@@ -259,6 +306,7 @@ def analyze_corpus(
             "consolidates_files": sorted(set(info["files"])),
             "join_conditions": join_conditions,
             "join_key_stability": {
+                "keys": key_entries,
                 "stable_keys": stable_keys,
                 "total_distinct_keys": len(info["keys"]),
             },
@@ -274,6 +322,13 @@ def analyze_corpus(
             "aggregated": [c for c, _ in tu["aggregated"].most_common(5)],
         }
 
+    # ---- Apply --max-candidates cap (0 means 0; no unlimited sentinel) ----
+    total_candidates = len(candidates)
+    truncated = False
+    if max_candidates >= 0 and total_candidates > max_candidates:
+        candidates = candidates[:max_candidates]
+        truncated = True
+
     return {
         "success": True,
         "dialect": dialect,
@@ -281,6 +336,12 @@ def analyze_corpus(
         "files_skipped": len(skipped),
         "skipped_files": skipped,
         "candidates": candidates,
+        "candidate_summary": {
+            "total": total_candidates,
+            "shown": len(candidates),
+            "truncated": truncated,
+            "max_candidates": max_candidates,
+        },
         "hot_columns": hot_columns,
     }
 
@@ -310,20 +371,41 @@ def format_as_markdown(result: dict) -> str:
         )
         return "\n".join(lines)
 
-    lines.append(f"## Candidates ({len(cands)})")
+    summary = result.get("candidate_summary", {})
+    if summary.get("truncated"):
+        lines.append(
+            f"> Showing top {summary['shown']} of {summary['total']} candidates. "
+            f"Raise `--max-candidates` to see more."
+        )
+        lines.append("")
+
+    lines.append(f"## Candidates (showing {len(cands)} of {summary.get('total', len(cands))})")
     lines.append("")
     for c in cands:
         lines.append(f"### {c['candidate_id']}: {', '.join(c['tables'])}")
         lines.append(f"- **Co-join count**: {c['co_join_count']}")
         lines.append(f"- **Consolidates**: {', '.join(c['consolidates_files'])}")
-        if c["join_key_stability"]["stable_keys"]:
+
+        # Join key stability: show stable keys prominently, then near-stable.
+        stability = c["join_key_stability"]
+        stable = [e for e in stability["keys"] if e["stable"]]
+        unstable = [e for e in stability["keys"] if not e["stable"]]
+        if stable:
             lines.append(
-                "- **Stable join keys**: "
-                + "; ".join(c["join_key_stability"]["stable_keys"])
+                "- **Stable join keys** (present in every occurrence): "
+                + "; ".join(f"`{e['key']}`" for e in stable)
             )
-        lines.append("- **Join conditions**:")
+        if unstable:
+            lines.append("- **Other join keys**:")
+            for e in unstable:
+                lines.append(
+                    f"  - `{e['key']}` (x{e['occurrences']} of {c['co_join_count']})"
+                )
+
+        lines.append("- **Join conditions** (normalized):")
         for jc in c["join_conditions"]:
-            lines.append(f"  - `{jc['condition']}` (x{jc['occurrences']})")
+            norm = ", ".join(jc["normalized"]) or jc["condition"]
+            lines.append(f"  - `{norm}` (x{jc['occurrences']})")
         lines.append("- **Per-table column hints**:")
         for tbl, hints in c["table_column_hints"].items():
             sel = ", ".join(h["column"] for h in hints["selected"]) or "-"
@@ -352,6 +434,12 @@ def main():
         default=2,
         help="Minimum co-occurrence to flag a candidate (default: 2).",
     )
+    parser.add_argument(
+        "--max-candidates",
+        type=int,
+        default=10,
+        help="Maximum number of candidates to return (default: 10; 0 returns none).",
+    )
     parser.add_argument("--format", "-f", choices=["json", "markdown"], default="json")
 
     args = parser.parse_args()
@@ -366,10 +454,18 @@ def main():
             "files_skipped": 0,
             "skipped_files": [],
             "candidates": [],
+            "candidate_summary": {
+                "total": 0,
+                "shown": 0,
+                "truncated": False,
+                "max_candidates": args.max_candidates,
+            },
             "hot_columns": {},
         }
     else:
-        result = analyze_corpus(files, args.dialect, schema, args.min_co_join)
+        result = analyze_corpus(
+            files, args.dialect, schema, args.min_co_join, args.max_candidates
+        )
 
     if args.format == "markdown":
         print(format_as_markdown(result))

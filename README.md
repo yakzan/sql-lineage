@@ -110,9 +110,13 @@ Options:
   -d, --dialect       SQL dialect (default: redshift)
   -s, --schema        JSON schema string or @filepath (shared across all files)
   --min-co-join N     Minimum co-occurrence to flag a candidate (default: 2)
+  --max-candidates N  Maximum candidates to return (default: 10; 0 returns none)
   -f, --format        Output: json (default), markdown
   # CTEs and subquery aliases are excluded from candidates; only base tables count.
+  # Self-referential joins (u1 JOIN u2) are not surfaced in v1.
+  # Compound join keys (AND) are split into separate normalized pairs.
   # Column hints are per-table frequency only; derived columns are NOT reconciled across files.
+  # Filter hints include WHERE clauses at all scopes (root + CTEs + subqueries).
   # Files that fail to parse are skipped (skipped_files[]); the run never aborts.
   # candidates: [] is a valid result when the corpus is sporadic.
 ```
@@ -215,9 +219,9 @@ uv run pytest tests/test_trace_column.py -v
 | `test_list_ctes.py` | CTE listing | 5 |
 | `test_new_features.py` | Expression truncation, depth limits, diagrams | 15 |
 | `test_impact_analysis.py` | Impact analysis, self-ref resolution, data types, aggregation, summary/line-numbers, alias/base matching, UNION branches, graph export, diff impact, inline subqueries | 50 |
-| `test_corpus_analysis.py` | dbt model discovery from a SQL corpus | 14 |
+| `test_corpus_analysis.py` | dbt model discovery from a SQL corpus | 33 |
 
-**Total: 111 tests**
+**Total: 130 tests**
 
 ## License
 

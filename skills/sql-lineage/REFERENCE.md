@@ -285,54 +285,77 @@ which tables are repeatedly joined together and emits raw structural signals
 - `--dialect, -d`: SQL dialect (default: redshift)
 - `--schema, -s`: JSON schema string or `@filepath` (shared across all files)
 - `--min-co-join`: Minimum co-occurrence to flag a candidate (default: 2)
+- `--max-candidates`: Maximum candidates to return (default: 10; 0 returns none)
 - `--format, -f`: Output format: `json` (default), `markdown`
 
 **Design notes:**
 - CTE names and subquery aliases are excluded from candidates; only base source
   tables are considered for co-join grouping.
+- Self-referential joins (e.g. `users u1 JOIN users u2`) are NOT surfaced as
+  candidates in v1 — they collapse to a single-table set with no co-join group.
 - Column hints are per-source-table frequency counts only. Computed/derived
   columns are NOT reconciled across files.
+- Compound join keys (`ON a.id = b.id AND a.tenant = b.tenant`) are split into
+  separate normalized pairs so each key is tracked independently.
+- Filter column hints include WHERE clauses at ALL scopes (root + CTEs +
+  subqueries), consistent with the selected/aggregated hint scope.
 - Files that fail to parse are collected in `skipped_files[]`; the run never
   aborts on one bad file.
 - `candidates: []` is a valid result when the corpus is sporadic.
 
-**Output (JSON):**
+**Output (JSON)** — example from two files joining `orders`+`users`+`order_items`:
 ```json
 {
   "success": true,
   "dialect": "redshift",
-  "files_analyzed": 5,
-  "files_skipped": 1,
-  "skipped_files": [{"file": "broken.sql", "error": "..."}],
+  "files_analyzed": 2,
+  "files_skipped": 0,
+  "skipped_files": [],
   "candidates": [
     {
       "candidate_id": "c1",
       "tables": ["order_items", "orders", "users"],
-      "co_join_count": 3,
-      "consolidates_files": ["q1.sql", "q2.sql", "q3.sql"],
+      "co_join_count": 2,
+      "consolidates_files": ["a.sql", "b.sql"],
       "join_conditions": [
-        {"condition": "o.id = oi.order_id", "occurrences": 3}
+        {
+          "condition": "\"u\".\"id\" = \"o\".\"user_id\"",
+          "normalized": ["o.user_id = u.id"],
+          "occurrences": 2
+        },
+        {
+          "condition": "\"o\".\"id\" = \"oi\".\"order_id\" AND \"o\".\"tenant_id\" = \"oi\".\"tenant_id\"",
+          "normalized": ["o.id = oi.order_id", "o.tenant_id = oi.tenant_id"],
+          "occurrences": 1
+        }
       ],
       "join_key_stability": {
+        "keys": [
+          {"key": "order_items.order_id = orders.id", "occurrences": 2, "stable": true},
+          {"key": "order_items.tenant_id = orders.tenant_id", "occurrences": 1, "stable": false},
+          {"key": "orders.user_id = users.id", "occurrences": 1, "stable": false}
+        ],
         "stable_keys": ["order_items.order_id = orders.id"],
-        "total_distinct_keys": 2
+        "total_distinct_keys": 3
       },
       "table_column_hints": {
         "orders": {
-          "files": 3,
-          "selected": [{"column": "id", "count": 3}],
-          "filtered": [{"column": "status", "count": 2}],
+          "files": 2,
+          "selected": [{"column": "id", "count": 2}, {"column": "status", "count": 2}],
+          "filtered": [{"column": "status", "count": 2}, {"column": "tenant_id", "count": 1}],
           "aggregated": []
         }
       }
     }
   ],
+  "candidate_summary": {
+    "total": 1,
+    "shown": 1,
+    "truncated": false,
+    "max_candidates": 10
+  },
   "hot_columns": {
-    "orders": {
-      "selected": ["id", "status", "amount"],
-      "filtered": ["status", "created_at"],
-      "aggregated": []
-    }
+    "orders": {"selected": ["id", "status", "amount"], "filtered": ["status"], "aggregated": []}
   }
 }
 ```
@@ -341,14 +364,23 @@ which tables are repeatedly joined together and emits raw structural signals
 - `tables` — base source tables joined together (sorted, CTEs excluded)
 - `co_join_count` — number of files in which this exact table set co-occurs
 - `consolidates_files` — the files where the co-join appears
-- `join_conditions` — raw join condition SQL, ranked by occurrence
-- `join_key_stability.stable_keys` — normalized join keys (alias-resolved to
-  base table names, sides sorted) present in *every* occurrence
+- `join_conditions` — raw join condition SQL with a `normalized` list (one entry
+  per equality in the condition; compound `AND` conditions yield multiple
+  entries), ranked by occurrence
+- `join_key_stability.keys` — per normalized key: `{key, occurrences, stable}`
+  where `stable` means present in *every* occurrence (`occurrences == co_join_count`)
+- `join_key_stability.stable_keys` — convenience list of keys where `stable: true`
 - `table_column_hints` — per-table columns that are selected / filtered /
   aggregated across the files in this candidate
 
-**Markdown format** renders a section per candidate plus a skipped-files
-section, or a "No strong model candidates found" message when empty.
+**Top-level fields:**
+- `candidate_summary` — `{total, shown, truncated, max_candidates}`; `truncated`
+  is true when `--max-candidates` capped the result
+
+**Markdown format** renders a section per candidate (stable keys separated from
+near-stable keys with occurrence counts), plus a skipped-files section, or a
+"No strong model candidates found" message when empty. When truncated, a note
+directs the user to raise `--max-candidates`.
 
 ## Advanced Patterns
 
