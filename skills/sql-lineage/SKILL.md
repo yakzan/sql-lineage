@@ -8,6 +8,7 @@ description: |
   - Debugging SQL queries to find field sources
   - Analyzing query structure and column dependencies
   - Extracting table and column metadata from SQL
+  - Discovering candidate dbt models from a corpus of ad-hoc SQL files
   Never guess about column origins - always use these tools for certainty.
 model: claude-sonnet-4-20250514
 allowed-tools: Read, Bash, Grep, Glob
@@ -234,6 +235,61 @@ uv run ${CLAUDE_PLUGIN_ROOT}/skills/sql-lineage/scripts/trace_column.py @query.s
 ```
 
 This agent-driven approach keeps the tool simple while allowing full traceability.
+
+## dbt Layer Discovery (Multi-Query)
+
+Use this workflow when an analyst or dbt engineer has a folder of ad-hoc `.sql`
+files and wants to know which tables are repeatedly joined together — i.e.
+candidates worth consolidating into dbt models.
+
+### Run the corpus analysis
+```bash
+uv run ${CLAUDE_PLUGIN_ROOT}/skills/sql-lineage/scripts/corpus_analysis.py \
+  ./queries --format json
+```
+
+The script emits **raw structural signals only**. It does NOT name models,
+assign layers (staging/intermediate/mart), or generate `{{ ref() }}` stubs.
+That judgment is yours.
+
+Options:
+- `--dialect, -d` — SQL dialect (default: redshift)
+- `--schema, -s` — JSON schema string or `@filepath` (shared across all files)
+- `--min-co-join N` — minimum co-occurrence to flag a candidate (default: 2)
+- `--format, -f` — `json` (default) or `markdown`
+
+### What you get
+- `candidates[]` — table groups joined together in multiple files, with:
+  - `co_join_count` and `consolidates_files`
+  - `join_conditions` ranked by occurrence
+  - `join_key_stability.stable_keys` — join keys present in *every* occurrence
+  - `table_column_hints` — per-table columns that are selected / filtered / aggregated
+- `hot_columns` — top selected/filtered/aggregated columns per table across the whole corpus
+- `skipped_files[]` — files that failed to parse (run never aborts on one bad file)
+
+### Agent workflow
+1. Run `corpus_analysis.py` on the directory.
+2. Review `candidates[]`. **Only surface candidates you judge self-evident.**
+   If the signal is weak or the corpus is sporadic, say "no strong model
+   candidates found" and explain why — an empty result is valid and honest.
+3. For each candidate you surface, propose **in chat** (never write files):
+   - A suggested model name (snake_case)
+   - The tables it groups, with the stable join keys
+   - Which ad-hoc files it consolidates
+   - A `SELECT ... FROM {{ ref('...') }} JOIN {{ ref('...') }} ON ...` stub
+   - A one-line rationale
+4. Offer to draft `schema.yml` test entries (`not_null` / `unique` on the join
+   grain) on request.
+
+### Caveats
+- Candidates are **structural** suggestions based on repeated joins. Business
+  semantics, grain, and layer assignment require analyst confirmation.
+- Column hints are per-source-table frequency only. Computed/derived columns
+  are **not** reconciled across files — expressions like `revenue_after_discount`
+  in one file will not be matched against `net_revenue` in another.
+- CTEs and subquery aliases are excluded from candidates; only base source
+  tables are considered for co-join grouping.
+- `candidates: []` is a valid result when the corpus is sporadic.
 
 ## For Complex Analysis
 

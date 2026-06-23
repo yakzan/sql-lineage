@@ -98,6 +98,25 @@ Options:
   # Inline subqueries are traversed like anonymous CTEs.
 ```
 
+### corpus_analysis.py
+Discover candidate dbt models from a corpus of ad-hoc SQL files. Finds tables
+that are repeatedly joined together and emits raw structural signals for the
+agent/analyst to turn into model proposals.
+
+```bash
+uv run ${CLAUDE_PLUGIN_ROOT}/skills/sql-lineage/scripts/corpus_analysis.py ./queries [OPTIONS]
+
+Options:
+  -d, --dialect       SQL dialect (default: redshift)
+  -s, --schema        JSON schema string or @filepath (shared across all files)
+  --min-co-join N     Minimum co-occurrence to flag a candidate (default: 2)
+  -f, --format        Output: json (default), markdown
+  # CTEs and subquery aliases are excluded from candidates; only base tables count.
+  # Column hints are per-table frequency only; derived columns are NOT reconciled across files.
+  # Files that fail to parse are skipped (skipped_files[]); the run never aborts.
+  # candidates: [] is a valid result when the corpus is sporadic.
+```
+
 ## Supported SQL Dialects
 
 | Dialect | Flag |
@@ -147,6 +166,7 @@ ln -sfn $(pwd) ~/.claude/plugins/sql-lineage
 Once installed, use slash commands:
 - `/trace-field` - Quick column lineage tracing
 - `/sql-lineage` - Full query analysis
+- `/discover-models` - Discover candidate dbt models from a folder of SQL files
 
 ## Examples
 
@@ -195,8 +215,9 @@ uv run pytest tests/test_trace_column.py -v
 | `test_list_ctes.py` | CTE listing | 5 |
 | `test_new_features.py` | Expression truncation, depth limits, diagrams | 15 |
 | `test_impact_analysis.py` | Impact analysis, self-ref resolution, data types, aggregation, summary/line-numbers, alias/base matching, UNION branches, graph export, diff impact, inline subqueries | 50 |
+| `test_corpus_analysis.py` | dbt model discovery from a SQL corpus | 14 |
 
-**Total: 97 tests**
+**Total: 111 tests**
 
 ## License
 

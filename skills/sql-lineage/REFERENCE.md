@@ -273,6 +273,83 @@ uv run impact_analysis.py @query.sql -c status --summary-only --include-line-num
 | Arithmetic (+, -, *, /) | NUMERIC |
 | EXTRACT(... FROM date) | INTEGER |
 
+### corpus_analysis.py
+
+Discover candidate dbt models from a corpus of ad-hoc SQL files. Aggregates
+which tables are repeatedly joined together and emits raw structural signals
+(no model naming, layering, or `{{ ref() }}` stubs — that is the agent's job).
+
+**Arguments:**
+- `inputs` (positional, one or more): directory of `.sql` files (globbed
+  recursively), `@file.sql` references, or bare file paths.
+- `--dialect, -d`: SQL dialect (default: redshift)
+- `--schema, -s`: JSON schema string or `@filepath` (shared across all files)
+- `--min-co-join`: Minimum co-occurrence to flag a candidate (default: 2)
+- `--format, -f`: Output format: `json` (default), `markdown`
+
+**Design notes:**
+- CTE names and subquery aliases are excluded from candidates; only base source
+  tables are considered for co-join grouping.
+- Column hints are per-source-table frequency counts only. Computed/derived
+  columns are NOT reconciled across files.
+- Files that fail to parse are collected in `skipped_files[]`; the run never
+  aborts on one bad file.
+- `candidates: []` is a valid result when the corpus is sporadic.
+
+**Output (JSON):**
+```json
+{
+  "success": true,
+  "dialect": "redshift",
+  "files_analyzed": 5,
+  "files_skipped": 1,
+  "skipped_files": [{"file": "broken.sql", "error": "..."}],
+  "candidates": [
+    {
+      "candidate_id": "c1",
+      "tables": ["order_items", "orders", "users"],
+      "co_join_count": 3,
+      "consolidates_files": ["q1.sql", "q2.sql", "q3.sql"],
+      "join_conditions": [
+        {"condition": "o.id = oi.order_id", "occurrences": 3}
+      ],
+      "join_key_stability": {
+        "stable_keys": ["order_items.order_id = orders.id"],
+        "total_distinct_keys": 2
+      },
+      "table_column_hints": {
+        "orders": {
+          "files": 3,
+          "selected": [{"column": "id", "count": 3}],
+          "filtered": [{"column": "status", "count": 2}],
+          "aggregated": []
+        }
+      }
+    }
+  ],
+  "hot_columns": {
+    "orders": {
+      "selected": ["id", "status", "amount"],
+      "filtered": ["status", "created_at"],
+      "aggregated": []
+    }
+  }
+}
+```
+
+**Candidate fields:**
+- `tables` — base source tables joined together (sorted, CTEs excluded)
+- `co_join_count` — number of files in which this exact table set co-occurs
+- `consolidates_files` — the files where the co-join appears
+- `join_conditions` — raw join condition SQL, ranked by occurrence
+- `join_key_stability.stable_keys` — normalized join keys (alias-resolved to
+  base table names, sides sorted) present in *every* occurrence
+- `table_column_hints` — per-table columns that are selected / filtered /
+  aggregated across the files in this candidate
+
+**Markdown format** renders a section per candidate plus a skipped-files
+section, or a "No strong model candidates found" message when empty.
+
 ## Advanced Patterns
 
 ### Tracing Through CTEs

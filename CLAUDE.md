@@ -17,12 +17,17 @@ Claude Code plugin providing deterministic SQL analysis via sqlglot AST parsing.
 │       ├── trace_column.py   # Column lineage tracing
 │       ├── analyze_query.py  # Full query analysis
 │       ├── extract_tables.py # Table extraction
-│       └── qualify_columns.py# Column qualification
+│       ├── qualify_columns.py# Column qualification
+│       ├── list_ctes.py      # CTE listing
+│       ├── impact_analysis.py# Reverse lineage / impact analysis
+│       └── corpus_analysis.py# Multi-query dbt model discovery
 ├── agents/
-│   └── sql-analyst.md        # SQL analysis agent definition
+│   ├── sql-analyst.md        # SQL analysis agent definition
+│   └── dbt-model-architect.md# dbt model proposal agent
 └── commands/
     ├── trace-field.md        # /trace-field slash command
-    └── sql-lineage.md        # /sql-lineage slash command
+    ├── sql-lineage.md        # /sql-lineage slash command
+    └── discover-models.md    # /discover-models slash command
 ```
 
 ## Key Conventions
@@ -164,5 +169,7 @@ Keep documentation in sync with code changes:
 
 - **Plugin folders use hyphens** (`sql-lineage`) per Claude Code spec - they cannot be Python packages
 - **No `__init__.py` in hyphenated folders** - tests use `sys.path.append()` instead
+- **Cross-script reuse via `sys.path.append`** - `corpus_analysis.py` imports `analyze_query.analyze_query` this way (kebab-case dir can't be a package); tests follow the same pattern
 - **Escape user content in HTML** - use `html.escape()` for HTML, `json.dumps()` for JS context
 - **REFERENCE.md examples must match actual output** - run scripts and copy real output
+- **Corpus tests use file fixtures** - `tests/fixtures/corpus/*.sql` (unlike other tests that use inline SQL strings); this is justified because `corpus_analysis.py` inherently takes a directory/file list as input
